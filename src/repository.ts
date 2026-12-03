@@ -6,13 +6,16 @@ import { document,edition,key,registry,review } from './input.js';
 import { conflicts,digest,formEvidence } from './evidence.js';
 import type { Evidence } from './evidence.js';
 import type { Analysis,Document,Edition,Registry,Review } from './model.js';
-import { need } from './model.js';
+import { compareText,need } from './model.js';
 import { concordance,alignment } from './concordance.js';
 import { packet,readPacketKeys } from './packets.js';
 import { triage } from './triage.js';
 import { auditPassages,inspectWindow } from './inspection.js';
 import { Search } from './search.js';
 import { editorialDelta } from './delta.js';
+import { blindSet,blindStatus,blindSubmission,checkSubmissionText,collate,determine,
+  reconcile,releaseConflicts,releaseManifest,releaseSearch,ruling } from './blind.js';
+import type { BlindSet,BlindSubmission,ComparisonReport,ReleaseEntry,Ruling } from './blind.js';
 
 interface ImportReceipt extends ReturnType<typeof account> {
   id:string;
@@ -57,6 +60,42 @@ CREATE TABLE IF NOT EXISTS editions (
   evidence TEXT NOT NULL,
   evidence_digest TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS blind_sets (
+  id TEXT PRIMARY KEY,
+  document TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS blind_submissions (
+  id TEXT PRIMARY KEY,
+  blind_set TEXT NOT NULL,
+  reviewer TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  UNIQUE(blind_set,reviewer)
+) STRICT;
+CREATE TABLE IF NOT EXISTS blind_comparisons (
+  blind_set TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  PRIMARY KEY(blind_set,seq),
+  UNIQUE(blind_set,digest)
+) STRICT;
+CREATE TABLE IF NOT EXISTS blind_rulings (
+  id TEXT PRIMARY KEY,
+  blind_set TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS blind_releases (
+  id TEXT PRIMARY KEY,
+  manifest TEXT NOT NULL,
+  manifest_digest TEXT NOT NULL,
+  evidence TEXT NOT NULL,
+  evidence_digest TEXT NOT NULL
+) STRICT;
 `;
 const limit=10_000;
 const engine='voice-index-v1';
@@ -84,6 +123,48 @@ interface EditionRow {
   manifest_digest:string;
   evidence:string;
   evidence_digest:string;
+}
+
+interface BlindSetRow {
+  id:string;
+  document:string;
+  revision:number;
+  payload:string;
+  fingerprint:string;
+}
+
+interface BlindSubmissionRow {
+  id:string;
+  blind_set:string;
+  reviewer:string;
+  payload:string;
+  fingerprint:string;
+}
+
+interface BlindComparisonRow {
+  blind_set:string;
+  seq:number;
+  digest:string;
+  payload:string;
+}
+
+interface BlindRulingRow {
+  id:string;
+  blind_set:string;
+  payload:string;
+  fingerprint:string;
+}
+
+interface ReleaseParticipation {
+  set:string;
+  comparison:string;
+  submissions:string[];
+  rulings:string[];
+}
+
+interface EnrichedRelease {
+  id:string;
+  sets:ReleaseParticipation[];
 }
 
 interface Compared {
@@ -406,6 +487,297 @@ export class Repository {
       return {id:doc.id,title:doc.title,revision:doc.revision,parent:doc.parent,
         lineage:doc.lineage,digest:row.fingerprint,analysis:row.analysis_digest};
     }),next:rows.length>limit?page.at(-1)!.revision:null};
+  }
+
+  private blindSetRow(id:string):BlindSetRow|undefined {
+    return this.db.prepare('SELECT * FROM blind_sets WHERE id=?').get(id) as unknown as BlindSetRow|undefined;
+  }
+
+  private loadBlindSet(id:string):BlindSet {
+    const row=this.blindSetRow(id);
+    need(row,'missing-set','没有这个盲审提交组合',404);
+    const item=stored<BlindSet>(row.payload,row.fingerprint,'盲审组合');
+    need(item.id===row.id&&item.document===row.document&&item.revision===row.revision,
+      'integrity-error','盲审组合档案编号不一致',500);
+    return item;
+  }
+
+  putBlindSet(raw:unknown) {
+    const set=blindSet(raw);
+    const fingerprint=digest(set);
+    return this.transact(()=>{
+      this.material(set.document,set.revision);
+      const previous=this.blindSetRow(set.id);
+      if(previous) {
+        this.loadBlindSet(set.id);
+        need(previous.fingerprint===fingerprint,'set-conflict','相同组合编号已有不同定义',409);
+        return {id:set.id,created:false,fingerprint};
+      }
+      this.db.prepare('INSERT INTO blind_sets VALUES(?,?,?,?,?)')
+        .run(set.id,set.document,set.revision,JSON.stringify(set),fingerprint);
+      return {id:set.id,created:true,fingerprint};
+    });
+  }
+
+  private submissionRow(id:string):BlindSubmissionRow|undefined {
+    return this.db.prepare('SELECT * FROM blind_submissions WHERE id=?').get(id) as
+      unknown as BlindSubmissionRow|undefined;
+  }
+
+  private loadSubmission(id:string):BlindSubmission {
+    const row=this.submissionRow(id);
+    need(row,'missing-submission','缺少初审提交 '+id,404);
+    const item=stored<BlindSubmission>(row.payload,row.fingerprint,'初审提交');
+    need(item.id===row.id&&item.set===row.blind_set&&item.reviewer===row.reviewer,
+      'integrity-error','初审提交档案编号不一致',500);
+    return item;
+  }
+
+  private submissionsFor(set:string) {
+    const rows=this.db.prepare('SELECT * FROM blind_submissions WHERE blind_set=? ORDER BY reviewer')
+      .all(set) as unknown as BlindSubmissionRow[];
+    return rows.map(row=>this.loadSubmission(row.id));
+  }
+
+  private latestComparison(set:string) {
+    return this.db.prepare('SELECT seq,digest FROM blind_comparisons WHERE blind_set=? ORDER BY seq DESC LIMIT 1')
+      .get(set) as unknown as {seq:number;digest:string}|undefined;
+  }
+
+  private loadComparison(set:string,value:string):ComparisonReport {
+    const row=this.db.prepare('SELECT * FROM blind_comparisons WHERE blind_set=? AND digest=?')
+      .get(set,value) as unknown as BlindComparisonRow|undefined;
+    need(row,'unknown-basis','没有这份裁决前件',404);
+    const report=stored<ComparisonReport>(row.payload,row.digest,'比较状态');
+    need(report.set===row.blind_set&&report.seq===row.seq,'integrity-error','比较状态档案编号不一致',500);
+    return report;
+  }
+
+  private snapshot(set:BlindSet,doc:Document) {
+    const submissions=this.submissionsFor(set.id);
+    const latest=this.latestComparison(set.id);
+    const seq=(latest?.seq??0)+1;
+    const body=reconcile(doc,set,submissions,seq,this.registryDigest);
+    const value=digest(body);
+    this.db.prepare('INSERT INTO blind_comparisons VALUES(?,?,?,?)')
+      .run(set.id,seq,value,JSON.stringify(body));
+    return {seq,digest:value};
+  }
+
+  putBlindSubmission(raw:unknown) {
+    const input=blindSubmission(raw,this.registry);
+    const fingerprint=digest(input);
+    return this.transact(()=>{
+      const set=this.loadBlindSet(input.set);
+      const material=this.material(set.document,set.revision);
+      checkSubmissionText(input,material.doc.text);
+      need(set.roster.includes(input.reviewer),'unknown-reviewer','提交人不在初审名单',409);
+      const previous=this.submissionRow(input.id);
+      if(previous) {
+        this.loadSubmission(input.id);
+        need(previous.fingerprint===fingerprint,'submission-conflict','相同提交编号已有不同内容',409);
+        return {id:input.id,created:false,fingerprint,seq:null,digest:null};
+      }
+      need(!this.db.prepare('SELECT 1 FROM blind_submissions WHERE blind_set=? AND reviewer=?')
+        .get(input.set,input.reviewer),
+        'reviewer-already-submitted','该初审已经提交，闭合前不能参照他人意见更新',409);
+      this.db.prepare('INSERT INTO blind_submissions VALUES(?,?,?,?,?)')
+        .run(input.id,input.set,input.reviewer,JSON.stringify(input),fingerprint);
+      const snapshot=this.latestComparison(input.set)?this.snapshot(set,material.doc):null;
+      return {id:input.id,created:true,fingerprint,seq:snapshot?.seq??null,digest:snapshot?.digest??null};
+    });
+  }
+
+  closeBlindSet(id:string) {
+    const name=key(id,'blind set');
+    return this.transact(()=>{
+      const set=this.loadBlindSet(name);
+      const latest=this.latestComparison(name);
+      if(latest) return {id:name,created:false,seq:latest.seq,digest:latest.digest};
+      const submissions=this.submissionsFor(name);
+      need(submissions.length>0,'empty-set','没有初审提交，不能闭合',409);
+      const material=this.material(set.document,set.revision);
+      const snapshot=this.snapshot(set,material.doc);
+      return {id:name,created:true,seq:snapshot.seq,digest:snapshot.digest};
+    });
+  }
+
+  blindSetStatus(id:string) {
+    const name=key(id,'blind set');
+    const set=this.loadBlindSet(name);
+    const latest=this.latestComparison(name)??null;
+    const comparison=latest?this.loadComparison(name,latest.digest):null;
+    return blindStatus(set,this.submissionsFor(name),latest,comparison,this.rulingsFor(name));
+  }
+
+  blindComparison(id:string,seq?:number) {
+    const name=key(id,'blind set');
+    this.loadBlindSet(name);
+    const row=seq===undefined?this.latestComparison(name):
+      this.db.prepare('SELECT seq,digest FROM blind_comparisons WHERE blind_set=? AND seq=?')
+        .get(name,seq) as unknown as {seq:number;digest:string}|undefined;
+    need(row,'missing-comparison','没有该比较状态',404);
+    return {...this.loadComparison(name,row.digest),digest:row.digest};
+  }
+
+  blindCollation(id:string) {
+    const name=key(id,'blind set');
+    this.loadBlindSet(name);
+    const latest=this.latestComparison(name);
+    need(latest,'set-not-closed','提交组合尚未闭合',409);
+    const comparison=this.loadComparison(name,latest.digest);
+    const rulings=this.rulingsFor(name).filter(item=>item.basis===latest.digest);
+    return {...collate(comparison,determine(comparison,rulings)),digest:latest.digest};
+  }
+
+  private rulingRow(id:string):BlindRulingRow|undefined {
+    return this.db.prepare('SELECT * FROM blind_rulings WHERE id=?').get(id) as
+      unknown as BlindRulingRow|undefined;
+  }
+
+  private loadRuling(id:string):Ruling {
+    const row=this.rulingRow(id);
+    need(row,'missing-ruling','缺少裁决 '+id,404);
+    const item=stored<Ruling>(row.payload,row.fingerprint,'裁决');
+    need(item.id===row.id&&item.set===row.blind_set,'integrity-error','裁决档案编号不一致',500);
+    return item;
+  }
+
+  private rulingsFor(set:string) {
+    const rows=this.db.prepare('SELECT * FROM blind_rulings WHERE blind_set=? ORDER BY id')
+      .all(set) as unknown as BlindRulingRow[];
+    return rows.map(row=>this.loadRuling(row.id));
+  }
+
+  putBlindRuling(raw:unknown) {
+    const input=ruling(raw);
+    const fingerprint=digest(input);
+    return this.transact(()=>{
+      const set=this.loadBlindSet(input.set);
+      need(set.adjudicators.includes(input.adjudicator),'unknown-adjudicator','裁决人不在裁决名单',409);
+      if(input.attribute==='person'&&input.value!==null)
+        need(this.registry.people.some(person=>person.id===input.value),'unknown-person','裁决的人物未登记');
+      if(input.attribute==='verb')
+        need(this.registry.predicates.some(row=>row.id===input.value),'unknown-predicate','裁决的谓词未登记');
+      const latest=this.latestComparison(input.set);
+      need(latest,'set-not-closed','提交组合尚未闭合，不能裁决',409);
+      const comparison=this.loadComparison(input.set,input.basis);
+      const group=comparison.groups.find(item=>item.span.start===input.group.start&&
+        item.span.end===input.group.end);
+      need(group,'unknown-group','裁决引用的原文位置不在比较结果中',409);
+      if(input.attribute==='presence')
+        need(group.presenceStatus!=='agreed-present','attribute-not-open','该位置的存在性并无分歧',409);
+      else
+        need(group.attributes[input.attribute].status!=='agreed',
+          'attribute-not-open','该属性在初审中已一致，无需裁决',409);
+      const previous=this.rulingRow(input.id);
+      if(previous) {
+        this.loadRuling(input.id);
+        need(previous.fingerprint===fingerprint,'ruling-id-conflict','相同裁决编号已有不同内容',409);
+        return {id:input.id,created:false,fingerprint,current:input.basis===latest.digest};
+      }
+      const clash=this.rulingsFor(input.set).some(item=>item.basis===input.basis&&
+        item.group.start===input.group.start&&item.group.end===input.group.end&&
+        item.attribute===input.attribute);
+      need(!clash,'ruling-conflict','该位置属性在此比较状态下已有裁决',409);
+      this.db.prepare('INSERT INTO blind_rulings VALUES(?,?,?,?)')
+        .run(input.id,input.set,JSON.stringify(input),fingerprint);
+      return {id:input.id,created:true,fingerprint,current:input.basis===latest.digest};
+    });
+  }
+
+  private releaseRow(id:string):EditionRow|undefined {
+    return this.db.prepare('SELECT * FROM blind_releases WHERE id=?').get(id) as
+      unknown as EditionRow|undefined;
+  }
+
+  private buildRelease(manifest:ReturnType<typeof releaseManifest>) {
+    const participation:ReleaseParticipation[]=[];
+    const entries:ReleaseEntry[]=[];
+    for(const setId of manifest.sets) {
+      const set=this.loadBlindSet(setId);
+      const latest=this.latestComparison(setId);
+      need(latest,'set-not-closed','提交组合尚未闭合，不能发布',409);
+      const comparison=this.loadComparison(setId,latest.digest);
+      const rulings=this.rulingsFor(setId).filter(item=>item.basis===latest.digest);
+      entries.push(...determine(comparison,rulings));
+      participation.push({set:setId,comparison:latest.digest,
+        submissions:this.submissionsFor(setId).map(item=>item.id),
+        rulings:rulings.map(item=>item.id).sort(compareText)});
+      need(entries.length<=limit,'release-capacity','此展册断言数量超出本地上限',413);
+    }
+    entries.sort((a,b)=>compareText(a.document,b.document)||a.revision-b.revision||
+      a.span.start-b.span.start||a.span.end-b.span.end||compareText(a.set,b.set));
+    const enriched:EnrichedRelease={id:manifest.id,sets:participation};
+    const inputDigest=digest({manifest:enriched,registry:this.registryDigest});
+    return {enriched,inputDigest,evidence:entries,evidenceDigest:digest(entries)};
+  }
+
+  putBlindRelease(raw:unknown) {
+    const manifest=releaseManifest(raw);
+    return this.transact(()=>{
+      const data=this.buildRelease(manifest);
+      const previous=this.releaseRow(manifest.id);
+      if(previous) {
+        const original=this.loadRelease(manifest.id);
+        need(original.inputDigest===data.inputDigest,'release-conflict','此展册编号已封存不同材料',409);
+        return {id:manifest.id,created:false,inputDigest:data.inputDigest,evidenceDigest:data.evidenceDigest};
+      }
+      this.db.prepare('INSERT INTO blind_releases VALUES(?,?,?,?,?)').run(manifest.id,
+        JSON.stringify(data.enriched),data.inputDigest,JSON.stringify(data.evidence),data.evidenceDigest);
+      return {id:manifest.id,created:true,inputDigest:data.inputDigest,evidenceDigest:data.evidenceDigest};
+    });
+  }
+
+  private loadRelease(name:string) {
+    const row=this.releaseRow(name);
+    need(row,'missing-release','找不到该展册',404);
+    const manifest=JSON.parse(row.manifest) as EnrichedRelease;
+    need(manifest.id===row.id,'integrity-error','展册编号不一致',500);
+    const entries=stored<ReleaseEntry[]>(row.evidence,row.evidence_digest,'展册证据');
+    return {manifest,evidence:entries,inputDigest:row.manifest_digest,evidenceDigest:row.evidence_digest};
+  }
+
+  blindRelease(name:string) {
+    const item=this.loadRelease(key(name,'blind release'));
+    return {id:item.manifest.id,manifest:item.manifest,inputDigest:item.inputDigest,
+      evidenceDigest:item.evidenceDigest,statements:item.evidence.length,
+      pending:item.evidence.filter(entry=>entry.open.length).map(entry=>({set:entry.set,
+        document:entry.document,revision:entry.revision,span:entry.span,basis:entry.basis,open:entry.open}))};
+  }
+
+  replayBlindRelease(name:string) {
+    const item=this.loadRelease(key(name,'blind release'));
+    const entries:ReleaseEntry[]=[];
+    for(const part of item.manifest.sets) {
+      const comparison=this.loadComparison(part.set,part.comparison);
+      const present=comparison.roster.flatMap(row=>row.submission?[row.submission]:[]).sort(compareText);
+      need(JSON.stringify(present)===JSON.stringify([...part.submissions].sort(compareText)),
+        'integrity-error','封存参与记录与比较状态不一致',500);
+      const rulings=part.rulings.map(id=>this.loadRuling(id));
+      for(const item2 of rulings)
+        need(item2.set===part.set&&item2.basis===part.comparison,
+          'integrity-error','封存裁决与参与记录不一致',500);
+      entries.push(...determine(comparison,rulings));
+    }
+    entries.sort((a,b)=>compareText(a.document,b.document)||a.revision-b.revision||
+      a.span.start-b.span.start||a.span.end-b.span.end||compareText(a.set,b.set));
+    const inputDigest=digest({manifest:item.manifest,registry:this.registryDigest});
+    need(inputDigest===item.inputDigest&&digest(entries)===item.evidenceDigest,
+      'integrity-error','重放得到的证据与封存结果不同',500);
+    return {...this.blindRelease(name),verified:true};
+  }
+
+  blindReleaseSearch(name:string,input:unknown) {
+    const item=this.loadRelease(key(name,'blind release'));
+    return {release:item.manifest.id,evidenceDigest:item.evidenceDigest,
+      ...releaseSearch(item.evidence,input)};
+  }
+
+  blindReleaseConflicts(name:string) {
+    const item=this.loadRelease(key(name,'blind release'));
+    return {release:item.manifest.id,evidenceDigest:item.evidenceDigest,
+      items:releaseConflicts(item.evidence)};
   }
 
   close() {

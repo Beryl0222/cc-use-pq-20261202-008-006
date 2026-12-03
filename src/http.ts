@@ -114,6 +114,76 @@ async function handle(repository:Repository,req:IncomingMessage,res:ServerRespon
       send(res,result.created?201:200,result);
       return;
     }
+    if(resource==='blind-sets') {
+      method(req,res,'POST');
+      const result=repository.putBlindSet(await read(req));
+      send(res,result.created?201:200,result);
+      return;
+    }
+    if(resource==='blind-releases') {
+      method(req,res,'POST');
+      const result=repository.putBlindRelease(await read(req));
+      send(res,result.created?201:200,result);
+      return;
+    }
+  }
+  if(resource==='blind-sets'&&segments.length===2&&id) {
+    method(req,res,'GET');
+    parameters(query,[]);
+    send(res,200,repository.blindSetStatus(named(id,'blind set')));
+    return;
+  }
+  if(resource==='blind-sets'&&segments.length===3&&id) {
+    const name=named(id,'blind set');
+    if(action==='submissions'||action==='rulings') {
+      method(req,res,'POST');
+      parameters(query,[]);
+      const result=action==='submissions'?
+        repository.putBlindSubmission(await read(req)):repository.putBlindRuling(await read(req));
+      send(res,result.created?201:200,result);
+      return;
+    }
+    if(action==='close') {
+      method(req,res,'POST');
+      parameters(query,[]);
+      const result=repository.closeBlindSet(name);
+      send(res,result.created?201:200,result);
+      return;
+    }
+    if(action==='comparison') {
+      method(req,res,'GET');
+      parameters(query,['seq']);
+      const seq=query.get('seq');
+      send(res,200,repository.blindComparison(name,seq===null?undefined:digits(seq,'seq',1,10000)));
+      return;
+    }
+    if(action==='collation') {
+      method(req,res,'GET');
+      parameters(query,[]);
+      send(res,200,repository.blindCollation(name));
+      return;
+    }
+  }
+  if(resource==='blind-releases'&&segments.length===2&&id) {
+    method(req,res,'GET');
+    parameters(query,[]);
+    send(res,200,repository.blindRelease(named(id,'blind release')));
+    return;
+  }
+  if(resource==='blind-releases'&&segments.length===3&&id) {
+    const name=named(id,'blind release');
+    if(action==='replay'||action==='conflicts') {
+      method(req,res,'GET');
+      parameters(query,[]);
+      send(res,200,action==='replay'?repository.replayBlindRelease(name):repository.blindReleaseConflicts(name));
+      return;
+    }
+    if(action==='search') {
+      method(req,res,'POST');
+      parameters(query,[]);
+      send(res,200,repository.blindReleaseSearch(name,await read(req)));
+      return;
+    }
   }
   if(resource==='documents'&&segments.length===2&&id) {
     method(req,res,'GET');
